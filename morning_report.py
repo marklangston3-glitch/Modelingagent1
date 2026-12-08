@@ -624,6 +624,7 @@ SCORING GUIDE for Investment Profile (1–10):
     parsed["sector_intelligence"]   = _section("===SECTOR_INTELLIGENCE===",    "===END_SECTOR_INTELLIGENCE===")
     parsed["outperformers"]         = _section("===OUTPERFORMERS===",          "===END_OUTPERFORMERS===")
     parsed["investment_strategy"]   = _section("===INVESTMENT_STRATEGY===",    "===END_INVESTMENT_STRATEGY===")
+    _save_cached_analysis(ticker, parsed)
     return parsed
 
 
@@ -674,6 +675,8 @@ OUTPUT EXACTLY this format — no extra text outside markers:
             model=MODEL, max_tokens=1200,
             messages=[{"role": "user", "content": prompt}],
         )
+        log.info("  macro tokens: in=%s out=%s req=%s",
+                 msg.usage.input_tokens, msg.usage.output_tokens, msg.id)
         raw = msg.content[0].text
         mood_s = raw.find("===MARKET_MOOD===")
         mood_e = raw.find("===END_MARKET_MOOD===")

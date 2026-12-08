@@ -47,7 +47,7 @@ from reportlab.platypus import Frame, Paragraph, Spacer, Table, TableStyle, Imag
 from config import (
     FIRM_NAME, FIRM_NAME_U, FIRM_NAME_FULL, EMAIL, RECIPIENTS,
     REPO_DIR, BRANCH, GIT_REMOTE,
-    ANTHROPIC_MODEL, get_anthropic_key,
+    ANTHROPIC_MODEL, SONNET_MODEL, get_anthropic_key,
     SECTOR_ETFS, MACRO_RATE_TICKERS,
     load_tickers,
 )
@@ -59,7 +59,7 @@ from config import (
 TICKERS     = load_tickers()
 REPORTS_DIR = REPO_DIR / "reports"
 LOG_FILE    = REPO_DIR / "weekly_report.log"
-MODEL       = ANTHROPIC_MODEL
+MODEL       = SONNET_MODEL
 
 # ── Colour palette (matches morning_report.py) ───────────────────────────────
 GS_NAVY  = HexColor("#002F5F")
@@ -314,6 +314,8 @@ OUTPUT EXACTLY this format — no extra text outside markers:
             model=MODEL, max_tokens=700,
             messages=[{"role": "user", "content": prompt}],
         )
+        log.info("  macro tokens: in=%s out=%s req=%s",
+                 msg.usage.input_tokens, msg.usage.output_tokens, msg.id)
         raw = msg.content[0].text
         s = raw.find("===WEEKLY_MACRO===")
         e = raw.find("===END_WEEKLY_MACRO===")
@@ -429,6 +431,150 @@ If no filings: "No material SEC filings this week. The thesis is unchanged."]
         "forward_look":  _sec("===FORWARD_LOOK===",   "===END_FORWARD_LOOK==="),
         "weekly_rating": _sec("===WEEKLY_RATING===",  "===END_WEEKLY_RATING==="),
     }
+
+
+def generate_all_tickers_weekly_batch(
+    ticker_data: list[dict],
+    macro: dict,
+    week_label: str,
+    client: anthropic.Anthropic,
+) -> dict[str, dict]:
+    """Submit all per-ticker weekly analyses as a single Message Batch and poll until done.
+    Returns {ticker: analysis_dict}."""
+    import time
+
+    requests = []
+    for td in ticker_data:
+        ticker     = td["ticker"]
+        company    = td["company"]
+        exch       = td["exch"]
+        price_data = td["price_data"]
+        news       = td["news"]
+        filings    = td["filings"]
+
+        wk_chg   = price_data["wk_chg_pct"]
+        wk_open  = price_data["wk_open"]
+        wk_close = price_data["wk_close"]
+        hi52     = price_data["wk52_high"]
+        lo52     = price_data["wk52_low"]
+        pct_rng  = ((wk_close - lo52) / (hi52 - lo52) * 100) if (hi52 > lo52) else 0
+
+        daily_lines = "\n".join(
+            f"  {d['date']}: open ${d['open']} → close ${d['close']}  (vol {d['volume']:,})"
+            for d in price_data.get("daily", [])
+        ) or "  (no daily data)"
+        news_lines = "\n".join(
+            f"  [{n['time']}] {n['publisher']}: {n['title']}" for n in news[:8]
+        ) or "  No news this week."
+        filing_lines = "\n".join(
+            f"  🚨 {f['form']} filed {f['date']}: {f.get('title','')}" for f in filings
+        ) or "  No new SEC filings this week."
+        sectors = macro.get("sectors", {})
+        sector_lines = "\n".join(
+            f"  {v['name']:14s} | 5D: {v['chg_5d']:+.2f}%"
+            for v in sorted(sectors.values(), key=lambda x: x["chg_5d"], reverse=True)[:6]
+        ) or "  No sector data."
+
+        prompt = f"""You are a senior equity research analyst at {FIRM_NAME} writing a weekly review note.
+Institutional quality: precise, data-referenced, concise. {week_label}.
+
+TICKER: {ticker}  |  COMPANY: {company}  |  EXCHANGE: {exch}
+Weekly: ${wk_open:.2f} → ${wk_close:.2f}  ({wk_chg:+.2f}%)  |  52-Wk: ${lo52}–${hi52}  ({pct_rng:.0f}% of range)
+
+DAILY PRICE ACTION (this week):
+{daily_lines}
+
+SEC FILINGS (past 7 days):
+{filing_lines}
+
+WEEK'S NEWS:
+{news_lines}
+
+TOP SECTOR MOVERS (5D):
+{sector_lines}
+
+OUTPUT EXACTLY this format — no extra text outside markers:
+
+===WEEK_SUMMARY===
+[2–3 sentences covering the key price driver(s) this week for {ticker}. Reference specific price levels, catalysts, or sector tailwinds/headwinds. Be data-specific.]
+===END_WEEK_SUMMARY===
+
+===WHAT_MOVED===
+• [Primary reason for the week's price action — specific, data-referenced]
+• [Secondary driver or notable event]
+• [Third bullet if relevant; omit if only two items]
+===END_WHAT_MOVED===
+
+===FILINGS_NOTE===
+[If filings exist: 1–2 sentences on what was filed and why it matters for the thesis.
+If no filings: "No material SEC filings this week. The thesis is unchanged."]
+===END_FILINGS_NOTE===
+
+===FORWARD_LOOK===
+• [Key catalyst or event to watch next week — specific]
+• [Price level or technical/fundamental signal to monitor]
+• [One forward-looking risk or opportunity specific to {ticker}'s business drivers]
+===END_FORWARD_LOOK===
+
+===WEEKLY_RATING===
+[One of: Strong Buy / Buy / Neutral / Sell / Strong Sell] | Conviction: [1-10]/10
+[One sentence rationale based on the week's developments]
+===END_WEEKLY_RATING==="""
+
+        requests.append({
+            "custom_id": ticker,
+            "params": {
+                "model": MODEL,
+                "max_tokens": 1200,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+        })
+
+    log.info("  Submitting batch of %d ticker analyses …", len(requests))
+    batch = client.beta.messages.batches.create(requests=requests)
+    log.info("  Batch ID: %s — polling …", batch.id)
+
+    while True:
+        time.sleep(15)
+        batch = client.beta.messages.batches.retrieve(batch.id)
+        done  = (batch.request_counts.succeeded + batch.request_counts.errored
+                 + batch.request_counts.expired)
+        total = done + batch.request_counts.processing
+        log.info("  Batch %s: %d/%d done", batch.id, done, total)
+        if batch.processing_status == "ended":
+            break
+
+    results: dict[str, dict] = {}
+    total_in = total_out = 0
+    for item in client.beta.messages.batches.results(batch.id):
+        t = item.custom_id
+        if item.result.type != "succeeded":
+            log.warning("  Batch item %s: %s", t, item.result.type)
+            results[t] = {}
+            continue
+        resp = item.result.message
+        total_in  += resp.usage.input_tokens
+        total_out += resp.usage.output_tokens
+        raw = resp.content[0].text if resp.content else ""
+
+        def _sec(open_m, close_m, _raw=raw):
+            s = _raw.find(open_m)
+            e = _raw.find(close_m)
+            if s == -1 or e == -1:
+                return ""
+            return _raw[s + len(open_m):e].strip()
+
+        results[t] = {
+            "week_summary":  _sec("===WEEK_SUMMARY===",  "===END_WEEK_SUMMARY==="),
+            "what_moved":    _sec("===WHAT_MOVED===",     "===END_WHAT_MOVED==="),
+            "filings_note":  _sec("===FILINGS_NOTE===",   "===END_FILINGS_NOTE==="),
+            "forward_look":  _sec("===FORWARD_LOOK===",   "===END_FORWARD_LOOK==="),
+            "weekly_rating": _sec("===WEEKLY_RATING===",  "===END_WEEKLY_RATING==="),
+        }
+
+    log.info("  Batch complete — total tokens: in=%d out=%d batch_id=%s",
+             total_in, total_out, batch.id)
+    return results
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1197,12 +1343,6 @@ def main():
         filings = get_weekly_filings(ticker)
         log.info("  news=%d  filings=%d", len(news), len(filings))
 
-        analysis = generate_ticker_weekly(
-            ticker, company, exch,
-            price_data, news, filings,
-            macro, week_label, client,
-        )
-
         log.info("  Generating chart …")
         chart = make_weekly_chart(ticker, RCOL_W, 130)
 
@@ -1211,7 +1351,6 @@ def main():
             "company":    company,
             "exch":       exch,
             "price_data": price_data,
-            "analysis":   analysis,
             "news":       news,
             "filings":    filings,
             "chart":      chart,
@@ -1220,6 +1359,12 @@ def main():
     if not all_td:
         log.error("No ticker data collected — exiting.")
         sys.exit(1)
+
+    # ── 2b. Batch all ticker analyses (non-time-sensitive) ──────────────────────
+    log.info("─── Batch Claude analyses ───")
+    batch_results = generate_all_tickers_weekly_batch(all_td, macro, week_label, client)
+    for td in all_td:
+        td["analysis"] = batch_results.get(td["ticker"], {})
 
     # ── 3. Build PDF ───────────────────────────────────────────────────────────
     log.info("─── Building weekly PDF ───")

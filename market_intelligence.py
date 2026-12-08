@@ -30,7 +30,7 @@ from typing import Any
 import anthropic
 import yfinance as yf
 
-from config import SECTOR_ETFS, ANTHROPIC_MODEL
+from config import SECTOR_ETFS, ANTHROPIC_MODEL, HAIKU_MODEL
 
 log = logging.getLogger("market_intel")
 
@@ -315,7 +315,7 @@ Output ONLY the paragraph — no headers, bullets, or extra formatting."""
 
     try:
         msg = client.messages.create(
-            model=ANTHROPIC_MODEL, max_tokens=600,
+            model=HAIKU_MODEL, max_tokens=600,
             messages=[{"role": "user", "content": prompt}],
         )
         return msg.content[0].text.strip()

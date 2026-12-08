@@ -24,7 +24,7 @@ from pathlib import Path
 import anthropic
 import yfinance as yf
 
-from config import ANTHROPIC_MODEL, get_anthropic_key, load_tickers, REPO_DIR
+from config import ANTHROPIC_MODEL, HAIKU_MODEL, get_anthropic_key, load_tickers, REPO_DIR
 
 log = logging.getLogger("prospects")
 
@@ -333,7 +333,7 @@ Continue through PROSPECT_{n}. Choose stocks with the best combination of theme 
     log.info("  Calling Claude for %d prospect theses …", n)
     try:
         msg = client.messages.create(
-            model=ANTHROPIC_MODEL,
+            model=HAIKU_MODEL,
             max_tokens=2000,
             messages=[{"role": "user", "content": prompt}],
         )
