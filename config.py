@@ -48,6 +48,8 @@ RECIPIENTS: list[str] = load_recipients()
 
 # ── Claude Model ──────────────────────────────────────────────────────────────
 ANTHROPIC_MODEL = "claude-opus-4-7"
+HAIKU_MODEL  = "claude-haiku-5-5"
+SONNET_MODEL = "claude-sonnet-5-5"
 
 
 # ── API Key Accessors ─────────────────────────────────────────────────────────

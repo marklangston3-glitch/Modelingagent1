@@ -49,7 +49,7 @@ from reportlab.platypus import Frame, Paragraph, Spacer, Table, TableStyle, Imag
 from config import (
     FIRM_NAME, FIRM_NAME_U, FIRM_NAME_FULL, EMAIL, RECIPIENTS,
     REPO_DIR, BRANCH, GIT_REMOTE,
-    ANTHROPIC_MODEL, get_anthropic_key,
+    ANTHROPIC_MODEL, HAIKU_MODEL, SONNET_MODEL, get_anthropic_key,
     SECTOR_ETFS, MACRO_RATE_TICKERS,
     load_tickers,
 )
@@ -65,11 +65,12 @@ from market_intelligence   import collect_market_intelligence
 #  RUNTIME CONSTANTS
 # ════════════════════════════════════════════════════════════════════════════
 
-TICKERS     = load_tickers()   # dynamic from tickers.txt
-STATE_FILE  = REPO_DIR / ".watchdog_state.json"
-REPORTS_DIR = REPO_DIR / "reports"
-LOG_FILE    = REPO_DIR / "morning_report.log"
-MODEL       = ANTHROPIC_MODEL
+TICKERS            = load_tickers()   # dynamic from tickers.txt
+STATE_FILE         = REPO_DIR / ".watchdog_state.json"
+ANALYSIS_CACHE_DIR = REPO_DIR / "analysis_cache"
+REPORTS_DIR        = REPO_DIR / "reports"
+LOG_FILE           = REPO_DIR / "morning_report.log"
+MODEL              = SONNET_MODEL
 
 # ── GS Colour Palette ────────────────────────────────────────────────────────
 GS_NAVY   = HexColor("#002F5F")
@@ -387,6 +388,37 @@ _JSON_DEFAULTS: dict = {
     "hedge": "See key risks",
 }
 
+# Static system prompt cached across all per-ticker calls (prompt caching).
+_ANALYSIS_SYSTEM = (
+    "You are a smart friend who works on Wall Street writing quick morning stock updates. "
+    "Write like you're texting someone who invests but isn't a finance professional. "
+    "Be clear, direct, use plain English. When you use a financial term, explain what it means "
+    "in the same breath. Help the reader THINK about stocks — give inferences, connect price "
+    "movement to the bigger picture including political/legislative angles."
+)
+
+
+def _has_new_10kq(filings: list) -> bool:
+    return any(f.get("form", "").upper().startswith(("10-K", "10-Q")) for f in filings)
+
+
+def _load_cached_analysis(ticker: str) -> dict | None:
+    path = ANALYSIS_CACHE_DIR / f"{ticker}.json"
+    try:
+        if path.exists():
+            return json.load(path.open())
+    except Exception:
+        pass
+    return None
+
+
+def _save_cached_analysis(ticker: str, analysis: dict) -> None:
+    ANALYSIS_CACHE_DIR.mkdir(exist_ok=True)
+    try:
+        json.dump(analysis, (ANALYSIS_CACHE_DIR / f"{ticker}.json").open("w"), indent=2)
+    except Exception as e:
+        log.warning("Could not save analysis cache for %s: %s", ticker, e)
+
 
 def generate_analysis(
     ticker: str, company: str, exch: str,
@@ -396,6 +428,12 @@ def generate_analysis(
     insider_data: dict | None = None,
     institutional_data: dict | None = None,
 ) -> dict:
+    if not _has_new_10kq(filings):
+        cached = _load_cached_analysis(ticker)
+        if cached is not None:
+            log.info("  %s: no new 10-K/10-Q — reusing cached analysis", ticker)
+            return cached
+
     price   = price_data["price"]
     chg     = price_data["change_pct"]
     cap     = fmt_cap(price_data["market_cap"])
@@ -543,11 +581,20 @@ SCORING GUIDE for Investment Profile (1–10):
     try:
         msg = client.messages.create(
             model=MODEL, max_tokens=3200,
+            system=[{"type": "text", "text": _ANALYSIS_SYSTEM, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
+            extra_headers={"anthropic-beta": "prompt-caching-2024-07-31"},
         )
     except Exception as api_err:
         log.error("  Claude API error for %s: %s", ticker, api_err)
         return dict(_JSON_DEFAULTS)
+    log.info("  %s tokens: in=%s cached_read=%s cached_write=%s out=%s req=%s",
+             ticker,
+             msg.usage.input_tokens,
+             getattr(msg.usage, "cache_read_input_tokens", 0),
+             getattr(msg.usage, "cache_creation_input_tokens", 0),
+             msg.usage.output_tokens,
+             msg.id)
     raw = msg.content[0].text
 
     # ── Parse JSON block ──────────────────────────────────────────────────────
